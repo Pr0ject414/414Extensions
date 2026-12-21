@@ -775,6 +775,113 @@
         return null;
     }
 
+    function extractPreferredMp4FromElement(video) {
+        if (!video) return '';
+        try {
+            let current = video;
+            for (let i = 0; i < 15; i++) {
+                if (!current) break;
+                const reactKeys = Object.keys(current).filter(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+                for (const key of reactKeys) {
+                    const variants = findVariantsInProps(current[key]);
+                    if (variants && variants.length > 0) {
+                        const mp4Variants = variants
+                            .map(v => ({
+                                url: v.url,
+                                type: v.contentType || v.content_type || '',
+                                bitrate: v.bitrate || 0
+                            }))
+                            .filter(v => v.url && /^https?:\/\//i.test(v.url) && v.type.includes('video/mp4'));
+                        if (mp4Variants.length > 0) {
+                            mp4Variants.sort((a, b) => b.bitrate - a.bitrate);
+                            return mp4Variants[0].url;
+                        }
+                    }
+                }
+                current = current.parentElement;
+            }
+            const directSrc = ((video.getAttribute && video.getAttribute('src')) || video.src || video.currentSrc) || '';
+            if (directSrc && /^https?:\/\//i.test(directSrc) && !/\.m3u8(\?|$)/i.test(directSrc)) {
+                return directSrc;
+            }
+        } catch (e) {}
+        return '';
+    }
+
+    function findArticleByTweetId(tweetId) {
+        const id = String(tweetId || '').trim();
+        if (!id || typeof document === 'undefined') return null;
+        const direct = document.querySelector(`article[data-tweet-id="${id}"], article[data-x-tweet-id="${id}"]`);
+        if (direct) return direct;
+        const articles = document.querySelectorAll('article[data-testid="tweet"]');
+        for (const article of articles) {
+            const links = article.querySelectorAll('a[href*="/status/"]');
+            for (const link of links) {
+                if (link.closest && link.closest('.x-force-comments-section')) continue;
+                const href = link.getAttribute('href') || '';
+                const m = href.match(/\/status\/(\d+)/);
+                if (m && m[1] === id) {
+                    return article;
+                }
+            }
+        }
+        return null;
+    }
+
+    function findQuoteCardInArticle(article) {
+        if (!article || !article.querySelector) return null;
+        const customQuote = article.querySelector('.x-friend-card-quote');
+        if (customQuote) return customQuote;
+        const headers = Array.from(article.querySelectorAll('[data-testid="User-Name"], [data-testid="UserName"]'))
+            .filter(el => !(el.closest && el.closest('.x-force-comments-section')));
+        const headerElem = headers[0] || null;
+        if (headers.length > 1) {
+            const roleLink = headers[1].closest ? headers[1].closest('[role="link"]') : null;
+            if (roleLink && article.contains(roleLink) && roleLink !== article && (!headerElem || !roleLink.contains(headerElem))) {
+                return roleLink;
+            }
+        }
+        const roleLinks = article.querySelectorAll('[role="link"]');
+        for (const rl of roleLinks) {
+            if (rl.closest && rl.closest('.x-force-comments-section')) continue;
+            if (headerElem && rl.contains && rl.contains(headerElem)) continue;
+            if (rl.querySelector && (rl.querySelector('[data-testid="User-Name"], [data-testid="UserName"]') || rl.querySelector('[data-testid="tweetText"]'))) {
+                return rl;
+            }
+        }
+        return null;
+    }
+
+    function extractArticleMediaVariants(tweetId) {
+        const article = findArticleByTweetId(tweetId);
+        if (!article || !article.querySelectorAll) {
+            return { media: [], quotedMedia: [] };
+        }
+        const quoteCard = findQuoteCardInArticle(article);
+        const media = [];
+        const quotedMedia = [];
+        const videos = article.querySelectorAll('video');
+        for (const vid of videos) {
+            if (vid.closest && vid.closest('.x-force-comments-section')) continue;
+            const poster = vid.getAttribute ? (vid.getAttribute('poster') || '') : '';
+            const safePoster = /^https?:\/\//i.test(poster) ? poster : '';
+            const videoUrl = extractPreferredMp4FromElement(vid);
+            if (!videoUrl) continue;
+            const entry = {
+                type: 'video',
+                posterUrl: safePoster,
+                url: safePoster || videoUrl,
+                videoUrl
+            };
+            if (quoteCard && quoteCard.contains && quoteCard.contains(vid)) {
+                if (quotedMedia.length < 4) quotedMedia.push(entry);
+            } else {
+                if (media.length < 4) media.push(entry);
+            }
+        }
+        return { media, quotedMedia };
+    }
+
     function findTweetId(element) {
         // Check DOM (article tag) up from video first so feed/quoted tweets resolve to their own tweet ID
         let current = element;
@@ -2141,6 +2248,19 @@
         if (event.data.type === 'X_POLL_BADGE_COUNT') {
             pollXBadgeCount();
         }
+        if (event.data.type === 'X_REQUEST_MEDIA_VARIANTS' && event.data.payload) {
+            const { requestId, tweetId } = event.data.payload;
+            const variants = extractArticleMediaVariants(tweetId);
+            window.postMessage({
+                type: 'X_MEDIA_VARIANTS_RESULT',
+                payload: {
+                    requestId,
+                    tweetId: String(tweetId || ''),
+                    media: variants.media,
+                    quotedMedia: variants.quotedMedia
+                }
+            }, '*');
+        }
     });
 
     if (typeof window !== 'undefined') {
@@ -2152,6 +2272,7 @@
             pollXBadgeCount,
             filterTimelineGraphQLPayload,
             filterTimelineGraphQLResponseText,
+            extractArticleMediaVariants,
             userLocationCache,
             get isModuleEnabled() { return isModuleEnabled; },
             get alwaysMuteEnabled() { return alwaysMuteEnabled; },

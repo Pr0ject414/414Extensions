@@ -205,6 +205,120 @@
         return out.trim();
     }
 
+    function isHttpUrl(url) {
+        return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+    }
+
+    function getMediaThumbKey(url) {
+        if (!url || typeof url !== 'string') return '';
+        const noQuery = url.split('?')[0].trim();
+        const vidMatch = noQuery.match(/\/(?:ext_tw_video_thumb|amplify_video_thumb|ext_tw_video|amplify_video|tweet_video)\/(\d+)/);
+        if (vidMatch && vidMatch[1]) return `video:${vidMatch[1]}`;
+        const mediaMatch = noQuery.match(/\/media\/([A-Za-z0-9_-]+)/);
+        if (mediaMatch && mediaMatch[1]) return `media:${mediaMatch[1]}`;
+        return noQuery.replace(/\.(jpg|jpeg|png|webp|gif|mp4)$/i, '');
+    }
+
+    function metaHasMissingVideoUrl(meta) {
+        if (!meta || typeof meta !== 'object') return false;
+        const lists = [meta.media, meta.quotedTweet && meta.quotedTweet.media];
+        for (const list of lists) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+                if (!item || typeof item !== 'object') continue;
+                if ((item.type === 'video' || item.type === 'animated_gif') && !isHttpUrl(item.videoUrl)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    const pendingMediaVariantRequests = new Map();
+    let mediaVariantReqSeq = 1;
+
+    function requestMainWorldVideoVariants(tweetId, timeoutMs = 150) {
+        if (!tweetId || typeof window === 'undefined' || typeof window.postMessage !== 'function') {
+            return Promise.resolve(null);
+        }
+        const requestId = `mv_${mediaVariantReqSeq++}_${Date.now()}`;
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                pendingMediaVariantRequests.delete(requestId);
+                resolve(null);
+            }, timeoutMs);
+            pendingMediaVariantRequests.set(requestId, { resolve, timer });
+            try {
+                window.postMessage({
+                    type: 'X_REQUEST_MEDIA_VARIANTS',
+                    payload: { requestId, tweetId: String(tweetId) }
+                }, '*');
+            } catch (e) {
+                clearTimeout(timer);
+                pendingMediaVariantRequests.delete(requestId);
+                resolve(null);
+            }
+        });
+    }
+
+    function mergeVideoVariantsIntoList(existingList = [], incomingList = []) {
+        if (!Array.isArray(incomingList) || incomingList.length === 0) return existingList || [];
+        const base = Array.isArray(existingList) ? existingList.map(item => ({ ...item })) : [];
+        const incomingByKey = new Map();
+        for (const inc of incomingList) {
+            if (!inc || !isHttpUrl(inc.videoUrl)) continue;
+            const key = getMediaThumbKey(inc.posterUrl || inc.url || inc.videoUrl);
+            if (key) incomingByKey.set(key, inc);
+        }
+        let matchedAny = false;
+        let vidCursor = 0;
+        const incomingVideos = incomingList.filter(inc => inc && isHttpUrl(inc.videoUrl));
+        for (let i = 0; i < base.length; i++) {
+            const cur = base[i];
+            if (!cur || (cur.type !== 'video' && cur.type !== 'animated_gif')) continue;
+            if (isHttpUrl(cur.videoUrl)) {
+                vidCursor++;
+                continue;
+            }
+            const key = getMediaThumbKey(cur.posterUrl || cur.url || cur.videoUrl);
+            const match = (key && incomingByKey.get(key)) || incomingVideos[vidCursor];
+            vidCursor++;
+            if (match && isHttpUrl(match.videoUrl)) {
+                cur.videoUrl = match.videoUrl;
+                if (!isHttpUrl(cur.posterUrl) && isHttpUrl(match.posterUrl)) {
+                    cur.posterUrl = match.posterUrl;
+                }
+                if (!isHttpUrl(cur.url)) {
+                    cur.url = cur.posterUrl || cur.videoUrl;
+                }
+                matchedAny = true;
+            }
+        }
+        if (!matchedAny && base.length === 0) {
+            return incomingVideos.slice(0, 4);
+        }
+        return base;
+    }
+
+    async function enrichMetaWithMainWorldVideoUrls(article, tweetId, meta) {
+        if (!meta || !article || !article.querySelector) return meta;
+        if (typeof document === 'undefined' || !document.getElementById || !document.getElementById('react-root')) return meta;
+        if (!article.querySelector('video') || !metaHasMissingVideoUrl(meta)) return meta;
+        const res = await requestMainWorldVideoVariants(tweetId);
+        if (!res) return meta;
+        const nextMeta = { ...meta };
+        if (Array.isArray(res.media) && res.media.length > 0) {
+            nextMeta.media = mergeVideoVariantsIntoList(nextMeta.media, res.media);
+        }
+        if (nextMeta.quotedTweet && Array.isArray(res.quotedMedia) && res.quotedMedia.length > 0) {
+            nextMeta.quotedTweet = {
+                ...nextMeta.quotedTweet,
+                media: mergeVideoVariantsIntoList(nextMeta.quotedTweet.media, res.quotedMedia)
+            };
+        }
+        return nextMeta;
+    }
+
     function extractTweetMetadataFromArticle(article, tweetId) {
         if (!article || !article.querySelector) return null;
         if (article._xPostItem && article._xPostItem.meta && (article._xPostItem.meta.screenName || article._xPostItem.meta.isHydrated)) {
@@ -296,10 +410,17 @@
         for (const vid of videos) {
             if (isInForceComments(vid)) continue;
             if (quoteCard && quoteCard.contains && quoteCard.contains(vid)) continue;
-            const poster = vid.getAttribute('poster') || '';
-            const src = vid.getAttribute('src') || '';
-            if (poster || src) {
-                media.push({ type: 'video', posterUrl: poster, url: src || poster });
+            const rawPoster = vid.getAttribute('poster') || '';
+            const rawSrc = vid.getAttribute('src') || '';
+            const safePoster = isHttpUrl(rawPoster) ? rawPoster : '';
+            const safeVideo = isHttpUrl(rawSrc) && !/\.m3u8(\?|$)/i.test(rawSrc) ? rawSrc : '';
+            if (safePoster || safeVideo) {
+                media.push({
+                    type: 'video',
+                    posterUrl: safePoster,
+                    url: safePoster || safeVideo,
+                    videoUrl: safeVideo
+                });
             }
         }
 
@@ -339,10 +460,17 @@
                 }
                 const qVideos = quoteCard.querySelectorAll('video');
                 for (const qVid of qVideos) {
-                    const poster = qVid.getAttribute('poster') || '';
-                    const src = qVid.getAttribute('src') || '';
-                    if (poster || src) {
-                        qMedia.push({ type: 'video', posterUrl: poster, url: src || poster });
+                    const rawPoster = qVid.getAttribute('poster') || '';
+                    const rawSrc = qVid.getAttribute('src') || '';
+                    const safePoster = isHttpUrl(rawPoster) ? rawPoster : '';
+                    const safeVideo = isHttpUrl(rawSrc) && !/\.m3u8(\?|$)/i.test(rawSrc) ? rawSrc : '';
+                    if (safePoster || safeVideo) {
+                        qMedia.push({
+                            type: 'video',
+                            posterUrl: safePoster,
+                            url: safePoster || safeVideo,
+                            videoUrl: safeVideo
+                        });
                     }
                 }
             }
@@ -586,37 +714,49 @@
         if (!tweetId || !isContextValid()) return;
         const cleanText = typeof text === 'string' ? text.trim() : '';
         if (!cleanText) return;
-        const meta = (fallbackMeta && fallbackMeta.screenName)
+        const baseMeta = (fallbackMeta && fallbackMeta.screenName)
             ? fallbackMeta
             : (article ? extractTweetMetadataFromArticle(article, tweetId) : fallbackMeta);
         locallyMarkedSeen.add(tweetId);
-        try {
-            chrome.runtime.sendMessage({
-                action: 'X_ADD_FORCE_COMMENT',
-                payload: { tweetId, text: cleanText, meta }
-            }, (response) => {
-                if (safeHasError() || !response || !response.success) {
-                    rollbackFailedPendingComments(tweetId, 'adds');
-                    const errMsg = response && response.error
-                        ? `Failed to send comment: ${response.error}`
-                        : 'Failed to send comment — try reloading the extension';
-                    if (window.XLocationUI && typeof window.XLocationUI.showToast === 'function') {
-                        window.XLocationUI.showToast(errMsg);
+        const sendComment = (meta) => {
+            try {
+                chrome.runtime.sendMessage({
+                    action: 'X_ADD_FORCE_COMMENT',
+                    payload: { tweetId, text: cleanText, meta }
+                }, (response) => {
+                    if (safeHasError() || !response || !response.success) {
+                        rollbackFailedPendingComments(tweetId, 'adds');
+                        const errMsg = response && response.error
+                            ? `Failed to send comment: ${response.error}`
+                            : 'Failed to send comment — try reloading the extension';
+                        if (window.XLocationUI && typeof window.XLocationUI.showToast === 'function') {
+                            window.XLocationUI.showToast(errMsg);
+                        }
+                        syncFriendsTimelineUI(true);
+                        return;
                     }
+                    if (Array.isArray(response.comments)) {
+                        updateAllDomCommentSections(tweetId, response.comments, true, meta);
+                    }
+                    checkedTweetsGeneration++;
                     syncFriendsTimelineUI(true);
-                    return;
+                });
+            } catch (e) {
+                rollbackFailedPendingComments(tweetId, 'adds');
+                if (window.XLocationUI && typeof window.XLocationUI.showToast === 'function') {
+                    window.XLocationUI.showToast('Failed to send comment — try reloading the extension');
                 }
-                if (Array.isArray(response.comments)) {
-                    updateAllDomCommentSections(tweetId, response.comments, true, meta);
-                }
-                checkedTweetsGeneration++;
-                syncFriendsTimelineUI(true);
-            });
-        } catch (e) {
-            rollbackFailedPendingComments(tweetId, 'adds');
-            if (window.XLocationUI && typeof window.XLocationUI.showToast === 'function') {
-                window.XLocationUI.showToast('Failed to send comment — try reloading the extension');
             }
+        };
+        const needsLookup = Boolean(
+            article && article.querySelector && article.querySelector('video') &&
+            metaHasMissingVideoUrl(baseMeta) &&
+            typeof document !== 'undefined' && document.getElementById && document.getElementById('react-root')
+        );
+        if (needsLookup) {
+            enrichMetaWithMainWorldVideoUrls(article, tweetId, baseMeta).then(sendComment).catch(() => sendComment(baseMeta));
+        } else {
+            sendComment(baseMeta);
         }
     }
 
@@ -656,23 +796,35 @@
         if (!tweetId || !isContextValid()) return;
 
         if (shouldForce) {
-            const meta = (fallbackMeta && fallbackMeta.screenName)
+            const baseMeta = (fallbackMeta && fallbackMeta.screenName)
                 ? fallbackMeta
                 : (article ? extractTweetMetadataFromArticle(article, tweetId) : fallbackMeta);
             locallyMarkedSeen.add(tweetId);
-            try {
-                chrome.runtime.sendMessage({
-                    action: 'X_FORCE_TWEET_TO_FRIENDS',
-                    payload: { tweetId, meta }
-                }, (response) => {
-                    if (safeHasError()) return;
-                    if (response && response.success && Array.isArray(response.comments)) {
-                        updateAllDomCommentSections(tweetId, response.comments, true, meta);
-                    }
-                    checkedTweetsGeneration++;
-                    syncFriendsTimelineUI(true);
-                });
-            } catch (e) {}
+            const sendForce = (meta) => {
+                try {
+                    chrome.runtime.sendMessage({
+                        action: 'X_FORCE_TWEET_TO_FRIENDS',
+                        payload: { tweetId, meta }
+                    }, (response) => {
+                        if (safeHasError()) return;
+                        if (response && response.success && Array.isArray(response.comments)) {
+                            updateAllDomCommentSections(tweetId, response.comments, true, meta);
+                        }
+                        checkedTweetsGeneration++;
+                        syncFriendsTimelineUI(true);
+                    });
+                } catch (e) {}
+            };
+            const needsLookup = Boolean(
+                article && article.querySelector && article.querySelector('video') &&
+                metaHasMissingVideoUrl(baseMeta) &&
+                typeof document !== 'undefined' && document.getElementById && document.getElementById('react-root')
+            );
+            if (needsLookup) {
+                enrichMetaWithMainWorldVideoUrls(article, tweetId, baseMeta).then(sendForce).catch(() => sendForce(baseMeta));
+            } else {
+                sendForce(baseMeta);
+            }
         } else {
             try {
                 chrome.runtime.sendMessage({
@@ -690,13 +842,22 @@
         }
     }
 
-    function requestTweetsHydration(tweetIds = []) {
-        if (!isContextValid() || !Array.isArray(tweetIds) || tweetIds.length === 0) return;
+    function requestTweetsHydration(tweetIds = [], options = {}) {
+        const opts = (options && typeof options === 'object') ? options : {};
+        const force = Boolean(opts.force);
+        const onComplete = typeof opts.onComplete === 'function' ? opts.onComplete : null;
+        if (!isContextValid() || !Array.isArray(tweetIds) || tweetIds.length === 0) {
+            if (onComplete) onComplete({}, true);
+            return;
+        }
         const batch = tweetIds
             .map(id => String(id || '').trim())
-            .filter(id => id && !inflightHydrateIds.has(id) && !isHydrationOnCooldown(id))
+            .filter(id => id && !inflightHydrateIds.has(id) && (force || !isHydrationOnCooldown(id)))
             .slice(0, 20);
-        if (batch.length === 0) return;
+        if (batch.length === 0) {
+            if (onComplete) onComplete({}, false);
+            return;
+        }
 
         batch.forEach(id => inflightHydrateIds.add(id));
 
@@ -708,7 +869,7 @@
         try {
             chrome.runtime.sendMessage({
                 action: 'X_HYDRATE_TWEETS',
-                payload: { tweetIds: batch }
+                payload: { tweetIds: batch, force }
             }, (response) => {
                 batch.forEach(id => inflightHydrateIds.delete(id));
                 if (safeHasError() || !response || !response.success || !response.hydrated) {
@@ -716,6 +877,10 @@
                         markHydrationFailed(id);
                         clearUnhydratedAttrForId(id);
                     });
+                    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                        console.warn('X Observer: Tweet hydration failed for batch', batch, response && response.error);
+                    }
+                    if (onComplete) onComplete({}, true);
                     return;
                 }
 
@@ -749,12 +914,14 @@
                     window.XLocationUI.updateHydratedCardsInDOM(hydrated);
                 }
                 observeTimelineArticles();
+                if (onComplete) onComplete(hydrated, false);
             });
         } catch (err) {
             batch.forEach(id => {
                 inflightHydrateIds.delete(id);
                 markHydrationFailed(id);
             });
+            if (onComplete) onComplete({}, true);
         }
     }
 
@@ -2173,6 +2340,15 @@
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('message', (event) => {
             if (event.source !== window || !event.data) return;
+            if (event.data.type === 'X_MEDIA_VARIANTS_RESULT' && event.data.payload && event.data.payload.requestId) {
+                const entry = pendingMediaVariantRequests.get(event.data.payload.requestId);
+                if (entry) {
+                    pendingMediaVariantRequests.delete(event.data.payload.requestId);
+                    clearTimeout(entry.timer);
+                    entry.resolve(event.data.payload);
+                }
+                return;
+            }
             if (event.data.type === 'X_PREFETCH_USERS' && event.data.payload && Array.isArray(event.data.payload.screenNames)) {
                 if (isUserActivelyScrolling || inflightScreenNames.size >= 4) return;
                 const names = event.data.payload.screenNames.slice(0, 4);

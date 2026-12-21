@@ -1258,5 +1258,182 @@ describe('XFriendsSyncManager', () => {
         await mgr.init();
         expect(global.chrome.storage.local.get).toHaveBeenCalledTimes(1);
     });
+
+    test('hydrateTweets prefers FxTwitter API for multi-video MP4s, sanitizes blob URLs, merges sender videoUrl, and supports forced retry', async () => {
+        const recentId = '2135100921264971953';
+        const mockFetch = jest.fn(async (url) => {
+            if (url.startsWith(`https://api.fxtwitter.com/i/status/${recentId}`)) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        code: 200,
+                        tweet: {
+                            id: recentId,
+                            text: 'Side-by-side clips',
+                            created_at: 'Mon Dec 21 19:51:42 +0000 2026',
+                            likes: 4710,
+                            replies: 180,
+                            retweets: 333,
+                            views: 222755,
+                            author: {
+                                screen_name: 'alexalbert__',
+                                name: 'Alex Albert',
+                                avatar_url: 'https://pbs.twimg.com/profile_images/1/ava_normal.jpg',
+                                verification: { verified: true }
+                            },
+                            media: {
+                                all: [
+                                    {
+                                        type: 'video',
+                                        thumbnail_url: 'https://pbs.twimg.com/amplify_video_thumb/2135099992872529920/img/a.jpg',
+                                        variants: [
+                                            { content_type: 'application/x-mpegURL', bitrate: 0, url: 'https://video.twimg.com/a.m3u8' },
+                                            { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/a_low.mp4' },
+                                            { content_type: 'video/mp4', bitrate: 10368000, url: 'https://video.twimg.com/a_high.mp4' }
+                                        ]
+                                    },
+                                    {
+                                        type: 'video',
+                                        thumbnail_url: 'https://pbs.twimg.com/amplify_video_thumb/2135100249622691840/img/b.jpg',
+                                        variants: [
+                                            { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/b_high.mp4' }
+                                        ]
+                                    }
+                                ]
+                            },
+                            quote: {
+                                id: '2135000000000000001',
+                                text: 'Quoted clip',
+                                author: {
+                                    screen_name: 'quoted_author',
+                                    name: 'Quoted Author',
+                                    avatar_url: 'https://pbs.twimg.com/profile_images/2/q_normal.jpg'
+                                },
+                                media: {
+                                    all: [
+                                        {
+                                            type: 'video',
+                                            thumbnail_url: 'https://pbs.twimg.com/amplify_video_thumb/2135000000000000099/img/q.jpg',
+                                            variants: [
+                                                { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/q_high.mp4' }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                };
+            }
+            return { ok: false, status: 403 };
+        });
+
+        const manager = new XFriendsSyncManager({
+            relays: ['wss://mock.relay'],
+            webSocketFactory: () => relayHub.createSocket(),
+            fetchFn: mockFetch
+        });
+        await manager.init();
+
+        // Sanitizer must reject blob: URLs while preserving https:// poster URLs
+        const sanitized = manager.sanitizeTweetMeta(recentId, {
+            screenName: 'alexalbert__',
+            media: [
+                {
+                    type: 'video',
+                    url: 'blob:https://x.com/dead-object-url',
+                    posterUrl: 'https://pbs.twimg.com/amplify_video_thumb/2135099992872529920/img/a.jpg',
+                    videoUrl: 'blob:https://x.com/dead-object-url'
+                }
+            ]
+        });
+        expect(sanitized.media[0]).toEqual({
+            type: 'video',
+            url: 'https://pbs.twimg.com/amplify_video_thumb/2135099992872529920/img/a.jpg',
+            posterUrl: 'https://pbs.twimg.com/amplify_video_thumb/2135099992872529920/img/a.jpg',
+            videoUrl: ''
+        });
+
+        const res = await manager.hydrateTweets([recentId]);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(mockFetch.mock.calls[0][0]).toBe(`https://api.fxtwitter.com/i/status/${recentId}`);
+        expect(res.hydrated[recentId]).toEqual(expect.objectContaining({
+            screenName: 'alexalbert__',
+            favoriteCount: 4710,
+            replyCount: 180,
+            retweetCount: 333,
+            viewCount: 222755,
+            isHydrated: true,
+            hydrationVersion: 4,
+            media: [
+                expect.objectContaining({
+                    type: 'video',
+                    videoUrl: 'https://video.twimg.com/a_high.mp4'
+                }),
+                expect.objectContaining({
+                    type: 'video',
+                    videoUrl: 'https://video.twimg.com/b_high.mp4'
+                })
+            ],
+            quotedTweet: expect.objectContaining({
+                screenName: 'quoted_author',
+                media: [
+                    expect.objectContaining({
+                        type: 'video',
+                        videoUrl: 'https://video.twimg.com/q_high.mp4'
+                    })
+                ]
+            })
+        }));
+
+        // Forced hydration must bypass hydrationVersion === 4 and failure cooldowns
+        mockFetch.mockClear();
+        await manager.hydrateTweets([recentId], { force: true });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+
+        // Unhydrated incoming snapshot with a real https videoUrl must backfill poster-only hydrated metadata
+        manager.state.postMetaMap['2135100999999999999'] = {
+            id: '2135100999999999999',
+            screenName: 'posteronly',
+            isHydrated: true,
+            hydrationVersion: 4,
+            media: [
+                {
+                    type: 'video',
+                    url: 'https://pbs.twimg.com/amplify_video_thumb/2135100999999999990/img/p.jpg',
+                    posterUrl: 'https://pbs.twimg.com/amplify_video_thumb/2135100999999999990/img/p.jpg',
+                    videoUrl: ''
+                }
+            ]
+        };
+        const merged = manager.sanitizeTweetMeta('2135100999999999999', {
+            screenName: 'posteronly',
+            isHydrated: false,
+            media: [
+                {
+                    type: 'video',
+                    url: 'https://pbs.twimg.com/amplify_video_thumb/2135100999999999990/img/p.jpg',
+                    posterUrl: 'https://pbs.twimg.com/amplify_video_thumb/2135100999999999990/img/p.jpg',
+                    videoUrl: 'https://video.twimg.com/backfilled.mp4'
+                }
+            ]
+        });
+        expect(merged.media[0].videoUrl).toBe('https://video.twimg.com/backfilled.mp4');
+
+        // Syndication fallback uses computed token instead of hardcoded token=x and logs when all sources fail
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const failFetch = jest.fn(async () => ({ ok: false, status: 403 }));
+        const failMgr = new XFriendsSyncManager({
+            relays: ['wss://mock.relay'],
+            webSocketFactory: () => relayHub.createSocket(),
+            fetchFn: failFetch
+        });
+        await failMgr.init();
+        await failMgr.hydrateTweets(['2135100921264971954']);
+        expect(failFetch.mock.calls.some(([u]) => u.includes('cdn.syndication.twimg.com/tweet-result') && !u.includes('token=x'))).toBe(true);
+        expect(warnSpy).toHaveBeenCalled();
+        warnSpy.mockRestore();
+    });
 });
 

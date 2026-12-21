@@ -1319,8 +1319,30 @@
         });
     }
 
-    function buildMediaGridElement(mediaArray, permalink, onNeedHydration = null) {
+    function isPlayableHttpVideoUrl(url) {
+        return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+    }
+
+    function metaHasPlayableVideo(meta) {
+        if (!meta || typeof meta !== 'object') return false;
+        const lists = [meta.media, meta.quotedTweet && meta.quotedTweet.media];
+        for (const list of lists) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+                if (!item || typeof item !== 'object') continue;
+                if ((item.type === 'video' || item.type === 'animated_gif') && isPlayableHttpVideoUrl(item.videoUrl)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function buildMediaGridElement(mediaArray, permalink, options = null) {
         if (!Array.isArray(mediaArray) || mediaArray.length === 0) return null;
+        const onNeedHydration = typeof options === 'function' ? options : (options && typeof options.onNeedHydration === 'function' ? options.onNeedHydration : null);
+        const onRetryVideo = (options && typeof options === 'object' && typeof options.onRetryVideo === 'function') ? options.onRetryVideo : null;
+
         const mediaGrid = document.createElement('div');
         mediaGrid.className = 'x-friend-card-media-grid';
         mediaGrid.setAttribute('data-media-count', String(mediaArray.length));
@@ -1328,8 +1350,9 @@
         mediaArray.forEach(m => {
             if (!m || typeof m !== 'object') return;
             const isVid = m.type === 'video' || m.type === 'animated_gif';
+            const playableVideoUrl = isVid && isPlayableHttpVideoUrl(m.videoUrl) ? m.videoUrl.trim() : '';
 
-            if (isVid && m.videoUrl) {
+            if (isVid && playableVideoUrl) {
                 const mediaWrap = document.createElement('div');
                 mediaWrap.className = 'x-friend-card-media-item is-video';
                 mediaWrap.addEventListener('click', (e) => e.stopPropagation());
@@ -1344,21 +1367,68 @@
                 video.setAttribute('muted', '');
                 video.setAttribute('playsinline', '');
                 video.preload = 'metadata';
-                if (m.posterUrl || m.url) {
-                    video.poster = m.posterUrl || m.url;
+                const safePoster = isPlayableHttpVideoUrl(m.posterUrl)
+                    ? m.posterUrl.trim()
+                    : (isPlayableHttpVideoUrl(m.url) ? m.url.trim() : '');
+                if (safePoster) {
+                    video.poster = safePoster;
                 }
-                video.src = m.videoUrl;
+                video.src = playableVideoUrl;
                 registerAutoplayVideo(video);
                 mediaWrap.appendChild(video);
                 mediaGrid.appendChild(mediaWrap);
-            } else {
-                const imgUrl = isVid ? (m.posterUrl || m.url) : m.url;
-                if (!imgUrl) return;
-                if (isVid && !m.videoUrl && typeof onNeedHydration === 'function') {
+            } else if (isVid) {
+                const rawImgUrl = isPlayableHttpVideoUrl(m.posterUrl)
+                    ? m.posterUrl.trim()
+                    : (isPlayableHttpVideoUrl(m.url) ? m.url.trim() : '');
+                if (!rawImgUrl) return;
+                if (onNeedHydration) {
                     onNeedHydration();
                 }
+
+                // Never wrap unhydrated video posters in <a href="permalink"> — clicking a video must retry inline, never force-navigate to the tweet page
+                const mediaBtn = document.createElement('div');
+                mediaBtn.className = 'x-friend-card-media-item is-video-poster';
+                mediaBtn.setAttribute('data-testid', 'tweetPhoto');
+                mediaBtn.setAttribute('role', 'button');
+                mediaBtn.setAttribute('tabindex', '0');
+                mediaBtn.setAttribute('aria-label', 'Load and play video');
+
+                const img = document.createElement('img');
+                img.src = rawImgUrl;
+                img.loading = 'lazy';
+                img.alt = 'Post media';
+                mediaBtn.appendChild(img);
+
+                const playBadge = document.createElement('span');
+                playBadge.className = 'x-friend-card-video-badge';
+                playBadge.textContent = '▶ Video';
+                mediaBtn.appendChild(playBadge);
+
+                const triggerRetry = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (mediaBtn.dataset.xLoading === 'true') return;
+                    if (onRetryVideo) {
+                        onRetryVideo(playBadge, mediaBtn);
+                    } else {
+                        playBadge.classList.add('is-error');
+                        playBadge.textContent = 'Video unavailable';
+                    }
+                };
+                mediaBtn.addEventListener('click', triggerRetry);
+                mediaBtn.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        triggerRetry(e);
+                    }
+                });
+
+                mediaGrid.appendChild(mediaBtn);
+            } else {
+                const imgUrl = isPlayableHttpVideoUrl(m.url) ? m.url.trim() : '';
+                if (!imgUrl) return;
                 const mediaLink = document.createElement('a');
-                mediaLink.className = `x-friend-card-media-item${isVid ? ' is-video-poster' : ''}`;
+                mediaLink.className = 'x-friend-card-media-item';
                 mediaLink.setAttribute('data-testid', 'tweetPhoto');
                 mediaLink.href = permalink;
                 mediaLink.addEventListener('click', (e) => e.stopPropagation());
@@ -1368,13 +1438,6 @@
                 img.loading = 'lazy';
                 img.alt = 'Post media';
                 mediaLink.appendChild(img);
-
-                if (isVid) {
-                    const playBadge = document.createElement('span');
-                    playBadge.className = 'x-friend-card-video-badge';
-                    playBadge.textContent = '▶ Video';
-                    mediaLink.appendChild(playBadge);
-                }
                 mediaGrid.appendChild(mediaLink);
             }
         });
@@ -1476,7 +1539,7 @@
             const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
             if (sel && String(sel).length > 0) return;
             const interactive = e.target && e.target.closest
-                ? e.target.closest('a, button, video, select, input, textarea, form, .x-force-comments-section, .x-location-inline-badge, .x-friend-card-quote')
+                ? e.target.closest('a, button, video, select, input, textarea, form, .x-friend-card-media-item, .x-friend-card-media-grid, .x-force-comments-section, .x-location-inline-badge, .x-friend-card-quote')
                 : null;
             if (interactive) return;
 
@@ -1676,10 +1739,40 @@
         const markNeedsHydration = isFullyHydrated ? null : () => {
             card.setAttribute('data-needs-hydration', 'true');
         };
+        const handleRetryVideo = (badgeEl, mediaWrap) => {
+            const activeCbs = card._xCallbacks || callbacks;
+            if (!activeCbs || typeof activeCbs.onHydrateTweets !== 'function') {
+                badgeEl.classList.remove('is-loading');
+                badgeEl.classList.add('is-error');
+                badgeEl.textContent = 'Video unavailable';
+                return;
+            }
+            mediaWrap.dataset.xLoading = 'true';
+            badgeEl.classList.remove('is-error');
+            badgeEl.classList.add('is-loading');
+            badgeEl.textContent = 'Loading video…';
+            activeCbs.onHydrateTweets([tweetId], {
+                force: true,
+                onComplete: (hydratedMap, failed) => {
+                    // If updateHydratedCardsInDOM already replaced this card with a playable <video>, nothing left to update
+                    if (!card.isConnected) return;
+                    mediaWrap.dataset.xLoading = 'false';
+                    badgeEl.classList.remove('is-loading');
+                    const latestMeta = hydratedMap && hydratedMap[tweetId];
+                    if (latestMeta && metaHasPlayableVideo(latestMeta)) {
+                        updateHydratedCardsInDOM(hydratedMap, activeCbs);
+                        return;
+                    }
+                    badgeEl.classList.add('is-error');
+                    badgeEl.textContent = failed ? 'Failed to load · Retry' : 'Video unavailable · Retry';
+                }
+            });
+        };
+        const mediaOptions = { onNeedHydration: markNeedsHydration, onRetryVideo: handleRetryVideo };
 
         // 5. Media Attachments (Photos & Playable Videos)
         if (hasMedia) {
-            const mediaGrid = buildMediaGridElement(outerMedia, permalink, markNeedsHydration);
+            const mediaGrid = buildMediaGridElement(outerMedia, permalink, mediaOptions);
             if (mediaGrid) {
                 rightCol.appendChild(mediaGrid);
             }
@@ -1698,6 +1791,10 @@
             quoteBox.className = 'x-friend-card-quote';
             quoteBox.setAttribute('role', 'link');
             quoteBox.addEventListener('click', (e) => {
+                const interactive = e.target && e.target.closest
+                    ? e.target.closest('a, button, video, .x-friend-card-media-item, .x-friend-card-media-grid')
+                    : null;
+                if (interactive) return;
                 e.stopPropagation();
                 if (e.metaKey || e.ctrlKey) {
                     window.open(qPermalink, '_blank', 'noopener');
@@ -1809,7 +1906,7 @@
             quoteBox.appendChild(quoteInner);
 
             if (Array.isArray(q.media) && q.media.length > 0) {
-                const qMediaGrid = buildMediaGridElement(q.media, qPermalink, markNeedsHydration);
+                const qMediaGrid = buildMediaGridElement(q.media, qPermalink, mediaOptions);
                 if (qMediaGrid) {
                     qMediaGrid.classList.add('x-friend-card-quote-media');
                     quoteBox.appendChild(qMediaGrid);
@@ -2026,7 +2123,10 @@
                 }
                 const prevItem = oldCard._xPostItem || { tweetId };
                 const prevMeta = prevItem.meta;
+                const hadPosterPlaceholder = Boolean(oldCard.querySelector && oldCard.querySelector('.is-video-poster'));
+                const gainedPlayableVideo = hadPosterPlaceholder && metaHasPlayableVideo(meta);
                 if (
+                    !gainedPlayableVideo &&
                     !oldCard.hasAttribute('data-needs-hydration') &&
                     prevMeta &&
                     prevMeta.isHydrated &&

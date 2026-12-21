@@ -331,8 +331,8 @@ export function handleMessage(request, sender, sendResponse) {
     }
 
     if (request.action === "X_HYDRATE_TWEETS") {
-        const { tweetIds } = request.payload || {};
-        friendsSync.hydrateTweets(tweetIds).then(res => {
+        const { tweetIds, force } = request.payload || {};
+        friendsSync.hydrateTweets(tweetIds, { force: Boolean(force) }).then(res => {
             sendResponse({ success: true, ...res });
         }).catch(err => {
             sendResponse({ success: false, error: err.message });

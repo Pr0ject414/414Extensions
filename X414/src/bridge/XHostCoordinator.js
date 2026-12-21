@@ -718,7 +718,7 @@ export class XHostCoordinator {
             case 'X_HYDRATE_TWEETS':
             case 'X_FRIENDS_HYDRATE_TWEETS': {
                 try {
-                    const res = await this.friendsSync.hydrateTweets(payload?.tweetIds || []);
+                    const res = await this.friendsSync.hydrateTweets(payload?.tweetIds || [], { force: Boolean(payload?.force) });
                     return { success: true, ...res };
                 } catch (err) {
                     return { success: false, error: err.message };

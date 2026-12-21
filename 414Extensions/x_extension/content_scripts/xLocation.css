@@ -1007,6 +1007,14 @@ article[data-testid="tweet"] .x-tweet-filtered-placeholder {
     outline: none;
 }
 
+.x-friend-card-media-item.is-video-poster {
+    cursor: pointer;
+}
+
+.x-friend-card-media-item.is-video-poster:hover .x-friend-card-video-badge {
+    background: rgba(29, 155, 240, 0.9);
+}
+
 .x-friend-card-video-badge {
     position: absolute;
     bottom: 10px;
@@ -1017,6 +1025,15 @@ article[data-testid="tweet"] .x-tweet-filtered-placeholder {
     font-weight: 700;
     padding: 3px 8px;
     border-radius: 6px;
+    transition: background-color 0.15s ease;
+}
+
+.x-friend-card-video-badge.is-loading {
+    background: rgba(29, 155, 240, 0.88);
+}
+
+.x-friend-card-video-badge.is-error {
+    background: rgba(244, 33, 46, 0.88);
 }
 
 /* Quoted Tweet Card (Authentic X Nested Quote Post Layout matching For You tab) */

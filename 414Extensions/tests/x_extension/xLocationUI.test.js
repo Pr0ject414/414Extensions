@@ -3708,5 +3708,94 @@ describe('xLocationUI.js', () => {
 
         jest.useRealTimers();
     });
+
+    test('unhydrated video posters never render as navigating anchors and retry inline on click', () => {
+        const tweetId = '2135100921264971953';
+        const fixedUpdatedAt = 1797882702000;
+        const posterUrl = 'https://pbs.twimg.com/amplify_video_thumb/2135099992872529920/img/_LqYJVkFGEHoAh66.jpg';
+        const mp4Url = 'https://video.twimg.com/amplify_video/2135099992872529920/vid/avc1/1920x1080/IykxxndiaTY3L2-V.mp4?tag=29';
+
+        let pendingComplete = null;
+        const onHydrateTweets = jest.fn((ids, opts) => {
+            pendingComplete = opts && opts.onComplete;
+        });
+
+        const card = window.XLocationUI.createFriendTweetCard({
+            tweetId,
+            forcedBy: ['morgkorg'],
+            isForced: true,
+            meta: {
+                id: tweetId,
+                screenName: 'alexalbert__',
+                authorName: 'Alex Albert',
+                text: 'Two videos',
+                permalink: `https://x.com/alexalbert__/status/${tweetId}`,
+                isHydrated: true,
+                hydrationVersion: 4,
+                updatedAt: fixedUpdatedAt,
+                media: [
+                    {
+                        type: 'video',
+                        url: posterUrl,
+                        posterUrl,
+                        videoUrl: ''
+                    }
+                ]
+            }
+        }, { onHydrateTweets });
+        document.body.appendChild(card);
+
+        const posterEl = card.querySelector('.x-friend-card-media-item.is-video-poster');
+        expect(posterEl).not.toBeNull();
+        expect(posterEl.tagName).toBe('DIV');
+        expect(posterEl.getAttribute('role')).toBe('button');
+        expect(posterEl.getAttribute('href')).toBeNull();
+
+        const beforeHref = window.location.href;
+        const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+        posterEl.dispatchEvent(clickEv);
+
+        expect(clickEv.defaultPrevented).toBe(true);
+        expect(window.location.href).toBe(beforeHref);
+        expect(onHydrateTweets).toHaveBeenCalledWith(
+            [tweetId],
+            expect.objectContaining({ force: true, onComplete: expect.any(Function) })
+        );
+        expect(posterEl.querySelector('.x-friend-card-video-badge').textContent).toBe('Loading video…');
+
+        // Failure updates the badge inline instead of navigating away
+        pendingComplete({}, true);
+        expect(posterEl.querySelector('.x-friend-card-video-badge').textContent).toBe('Failed to load · Retry');
+        expect(window.location.href).toBe(beforeHref);
+
+        // Retry succeeding upgrades card in-place even when updatedAt matches prior v4 hydration
+        posterEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        pendingComplete({
+            [tweetId]: {
+                id: tweetId,
+                screenName: 'alexalbert__',
+                authorName: 'Alex Albert',
+                text: 'Two videos',
+                permalink: `https://x.com/alexalbert__/status/${tweetId}`,
+                isHydrated: true,
+                hydrationVersion: 4,
+                updatedAt: fixedUpdatedAt,
+                media: [
+                    {
+                        type: 'video',
+                        url: posterUrl,
+                        posterUrl,
+                        videoUrl: mp4Url
+                    }
+                ]
+            }
+        }, false);
+
+        const upgradedCard = document.querySelector(`article.x-friend-tweet-card[data-tweet-id="${tweetId}"]`);
+        const videoEl = upgradedCard.querySelector('video.x-friend-card-video');
+        expect(videoEl).not.toBeNull();
+        expect(videoEl.src).toBe(mp4Url);
+        upgradedCard.remove();
+    });
 });
 

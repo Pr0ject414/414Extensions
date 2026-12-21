@@ -266,6 +266,17 @@ export class XFriendsSyncManager {
         }
     }
 
+    isHttpUrl(url) {
+        return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+    }
+
+    computeSyndicationToken(tweetId) {
+        const num = Number(tweetId);
+        if (!Number.isFinite(num) || num <= 0) return 'x';
+        const token = ((num / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+        return token || 'x';
+    }
+
     getMediaAssetKey(url) {
         if (!url || typeof url !== 'string') return '';
         const noQuery = url.split('?')[0].trim();
@@ -377,19 +388,63 @@ export class XFriendsSyncManager {
             if (!Array.isArray(rawArr) || rawArr.length === 0) {
                 return isAuthoritative ? [] : prevArr;
             }
+            const cleanPrev = Array.isArray(prevArr) ? prevArr : [];
+            const prevByKey = new Map();
+            for (const pm of cleanPrev) {
+                if (!pm || typeof pm !== 'object') continue;
+                const key = this.getMediaAssetKey(pm.posterUrl || pm.url || pm.videoUrl);
+                if (key) prevByKey.set(key, pm);
+            }
             return rawArr
-                .filter(m => m && typeof m === 'object' && (m.url || m.posterUrl || m.videoUrl))
+                .filter(m => m && typeof m === 'object' && (this.isHttpUrl(m.url) || this.isHttpUrl(m.posterUrl) || this.isHttpUrl(m.videoUrl)))
                 .slice(0, 4)
                 .map((m, idx) => {
-                    const prev = prevArr[idx] || {};
+                    const mKey = this.getMediaAssetKey(m.posterUrl || m.url || m.videoUrl);
+                    const prev = (mKey && prevByKey.get(mKey)) || cleanPrev[idx] || {};
                     const isVid = m.type === 'video' || m.type === 'animated_gif';
+                    const safeUrl = this.isHttpUrl(m.url) ? m.url.trim().slice(0, 450) : '';
+                    const safePoster = this.isHttpUrl(m.posterUrl) ? m.posterUrl.trim().slice(0, 450) : '';
+                    const safeVideo = this.isHttpUrl(m.videoUrl) ? m.videoUrl.trim().slice(0, 500) : '';
+                    const prevUrl = this.isHttpUrl(prev.url) ? prev.url.trim().slice(0, 450) : '';
+                    const prevPoster = this.isHttpUrl(prev.posterUrl) ? prev.posterUrl.trim().slice(0, 450) : '';
+                    const prevVideo = this.isHttpUrl(prev.videoUrl) ? prev.videoUrl.trim().slice(0, 500) : '';
+                    const resolvedPoster = safePoster || prevPoster;
+                    const resolvedVideo = isVid ? (safeVideo || prevVideo) : '';
+                    const resolvedUrl = safeUrl || prevUrl || resolvedPoster || resolvedVideo;
                     return {
                         type: isVid ? m.type : 'photo',
-                        url: typeof m.url === 'string' && m.url ? m.url.slice(0, 450) : (prev.url || ''),
-                        posterUrl: typeof m.posterUrl === 'string' && m.posterUrl ? m.posterUrl.slice(0, 450) : (prev.posterUrl || ''),
-                        videoUrl: typeof m.videoUrl === 'string' && m.videoUrl ? m.videoUrl.slice(0, 500) : (prev.videoUrl || '')
+                        url: resolvedUrl,
+                        posterUrl: resolvedPoster,
+                        videoUrl: resolvedVideo
                     };
                 });
+        };
+
+        const mergeMissingVideoUrls = (existingArr = [], incomingArr = []) => {
+            if (!Array.isArray(existingArr) || existingArr.length === 0) return [];
+            if (!Array.isArray(incomingArr) || incomingArr.length === 0) return existingArr;
+            const incomingByKey = new Map();
+            for (const im of incomingArr) {
+                if (!im || typeof im !== 'object' || !this.isHttpUrl(im.videoUrl)) continue;
+                const key = this.getMediaAssetKey(im.posterUrl || im.url || im.videoUrl);
+                if (key) incomingByKey.set(key, im.videoUrl.trim().slice(0, 500));
+            }
+            return existingArr.map((em, idx) => {
+                if (!em || typeof em !== 'object') return em;
+                const isVid = em.type === 'video' || em.type === 'animated_gif';
+                if (!isVid || this.isHttpUrl(em.videoUrl)) return em;
+                const key = this.getMediaAssetKey(em.posterUrl || em.url || em.videoUrl);
+                const fallbackItem = incomingArr[idx];
+                const candidate = (key && incomingByKey.get(key)) ||
+                    (fallbackItem && this.isHttpUrl(fallbackItem.videoUrl) ? fallbackItem.videoUrl.trim().slice(0, 500) : '');
+                if (!candidate) return em;
+                return {
+                    ...em,
+                    url: this.isHttpUrl(em.url) ? em.url : (this.isHttpUrl(em.posterUrl) ? em.posterUrl : candidate),
+                    posterUrl: this.isHttpUrl(em.posterUrl) ? em.posterUrl : '',
+                    videoUrl: candidate
+                };
+            });
         };
 
         let quotedTweet = existing.quotedTweet || null;
@@ -433,8 +488,15 @@ export class XFriendsSyncManager {
         }
 
         const rawOuterMedia = keepExistingHydrated
-            ? (existing.media || [])
+            ? mergeMissingVideoUrls(existing.media || [], rawMeta.media || [])
             : normalizeMediaArray(rawMeta.media, existing.media || [], Boolean(rawMeta.isHydrated));
+
+        if (keepExistingHydrated && quotedTweet && rawMeta.quotedTweet && Array.isArray(rawMeta.quotedTweet.media)) {
+            quotedTweet = {
+                ...quotedTweet,
+                media: mergeMissingVideoUrls(quotedTweet.media || [], rawMeta.quotedTweet.media)
+            };
+        }
 
         const quoteAssetKeys = new Set(
             (quotedTweet && Array.isArray(quotedTweet.media))
@@ -693,6 +755,137 @@ export class XFriendsSyncManager {
         });
     }
 
+    extractFxTwitterMedia(tweetObj) {
+        if (!tweetObj || typeof tweetObj !== 'object') return [];
+        const rawList = Array.isArray(tweetObj.media?.all)
+            ? tweetObj.media.all
+            : (Array.isArray(tweetObj.media?.videos) || Array.isArray(tweetObj.media?.photos)
+                ? [...(tweetObj.media.photos || []), ...(tweetObj.media.videos || [])]
+                : []);
+        const media = [];
+
+        for (const m of rawList.slice(0, 4)) {
+            if (!m || typeof m !== 'object') continue;
+            if (m.type === 'video' || m.type === 'gif' || m.type === 'animated_gif') {
+                const mediaType = (m.type === 'gif' || m.type === 'animated_gif') ? 'animated_gif' : 'video';
+                const variants = Array.isArray(m.variants)
+                    ? m.variants.filter(v => v && v.content_type === 'video/mp4' && this.isHttpUrl(v.url))
+                    : [];
+                variants.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+                const formats = Array.isArray(m.formats)
+                    ? m.formats.filter(f => f && f.container === 'mp4' && this.isHttpUrl(f.url))
+                    : [];
+                formats.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+                const directMp4 = this.isHttpUrl(m.url) && /\.mp4(\?|$)/i.test(m.url) ? m.url.trim() : '';
+                const bestMp4 = (variants[0]?.url || formats[0]?.url || directMp4 || '').trim();
+                const poster = this.isHttpUrl(m.thumbnail_url) ? m.thumbnail_url.trim() : '';
+
+                if (poster || bestMp4) {
+                    media.push({
+                        type: mediaType,
+                        url: poster || bestMp4,
+                        posterUrl: poster,
+                        videoUrl: bestMp4
+                    });
+                }
+            } else {
+                const photoUrl = this.isHttpUrl(m.url)
+                    ? m.url.trim()
+                    : (this.isHttpUrl(m.thumbnail_url) ? m.thumbnail_url.trim() : '');
+                if (photoUrl) {
+                    media.push({
+                        type: 'photo',
+                        url: photoUrl,
+                        posterUrl: '',
+                        videoUrl: ''
+                    });
+                }
+            }
+        }
+
+        return media;
+    }
+
+    parseFxTwitterTweet(tweetId, payload) {
+        const id = String(tweetId || '').trim();
+        if (!this.isValidRecentTweetId(id)) return null;
+
+        const data = payload && typeof payload === 'object' ? (payload.tweet || null) : null;
+        if (!data || typeof data !== 'object' || (!data.author && !data.text && !data.media)) {
+            return this.sanitizeTweetMeta(id, {
+                isUnavailable: true,
+                isHydrated: true,
+                updatedAt: Date.now()
+            });
+        }
+
+        const author = data.author || {};
+        const screenName = author.screen_name || '';
+        const authorName = author.name || screenName || '';
+        const avatarUrl = (this.isHttpUrl(author.avatar_url) ? author.avatar_url : '').replace('_normal.', '_bigger.');
+        const isVerified = Boolean(author.verification?.verified || author.verification?.type);
+        const inReplyToScreenName = data.replying_to || '';
+        const text = (data.text || '').trim();
+        const media = this.extractFxTwitterMedia(data);
+
+        const q = data.quote || data.quoted_tweet;
+        let quotedTweet = null;
+        if (q && typeof q === 'object' && (q.author || q.text || q.media)) {
+            const qAuthor = q.author || {};
+            quotedTweet = {
+                id: q.id || '',
+                screenName: qAuthor.screen_name || '',
+                authorName: qAuthor.name || qAuthor.screen_name || '',
+                avatarUrl: (this.isHttpUrl(qAuthor.avatar_url) ? qAuthor.avatar_url : '').replace('_normal.', '_bigger.'),
+                isVerified: Boolean(qAuthor.verification?.verified || qAuthor.verification?.type),
+                createdAt: q.created_at || null,
+                inReplyToScreenName: q.replying_to || '',
+                text: (q.text || '').trim(),
+                media: this.extractFxTwitterMedia(q)
+            };
+        }
+
+        const p = data.parent;
+        let parentTweet = null;
+        if (p && typeof p === 'object' && (p.author || p.text || p.media)) {
+            const pAuthor = p.author || {};
+            parentTweet = {
+                id: p.id || '',
+                screenName: pAuthor.screen_name || '',
+                authorName: pAuthor.name || pAuthor.screen_name || '',
+                avatarUrl: (this.isHttpUrl(pAuthor.avatar_url) ? pAuthor.avatar_url : '').replace('_normal.', '_bigger.'),
+                isVerified: Boolean(pAuthor.verification?.verified || pAuthor.verification?.type),
+                createdAt: p.created_at || null,
+                inReplyToScreenName: p.replying_to || '',
+                text: (p.text || '').trim(),
+                media: this.extractFxTwitterMedia(p)
+            };
+        }
+
+        return this.sanitizeTweetMeta(id, {
+            screenName,
+            authorName,
+            avatarUrl,
+            isVerified,
+            inReplyToScreenName,
+            text,
+            media,
+            quotedTweet,
+            parentTweet,
+            createdAt: data.created_at || null,
+            favoriteCount: typeof data.likes === 'number' ? data.likes : 0,
+            replyCount: typeof data.replies === 'number' ? data.replies : 0,
+            retweetCount: typeof data.retweets === 'number' ? data.retweets : 0,
+            viewCount: typeof data.views === 'number' ? data.views : 0,
+            isHydrated: true,
+            hydrationVersion: 4,
+            permalink: screenName ? `https://x.com/${screenName}/status/${id}` : `https://x.com/i/status/${id}`,
+            updatedAt: Date.now()
+        });
+    }
+
     needsTweetHydration(tweetId) {
         const meta = this.state.postMetaMap[tweetId];
         if (!meta) return true;
@@ -701,12 +894,79 @@ export class XFriendsSyncManager {
         return false;
     }
 
-    async hydrateTweets(tweetIds = []) {
+    async fetchTweetMetaFromSources(id) {
+        const failures = [];
+        let sawNotFound = false;
+
+        // 1. Primary: FxTwitter JSON API (returns progressive MP4 variants + full metrics; X's syndication endpoint returns 403)
+        try {
+            const fxUrl = `https://api.fxtwitter.com/i/status/${encodeURIComponent(id)}`;
+            const fxResp = await this.fetchFn(fxUrl, { credentials: 'omit' });
+            if (fxResp && fxResp.status === 404) {
+                sawNotFound = true;
+            } else if (fxResp && fxResp.ok) {
+                const fxData = await fxResp.json();
+                if (fxData && fxData.code === 404) {
+                    sawNotFound = true;
+                } else {
+                    const fxMeta = this.parseFxTwitterTweet(id, fxData);
+                    if (fxMeta && !fxMeta.isUnavailable) {
+                        return { meta: fxMeta, notFound: false, failures };
+                    }
+                    if (fxMeta && fxMeta.isUnavailable) {
+                        sawNotFound = true;
+                    }
+                }
+            } else {
+                failures.push(`fxtwitter:${fxResp ? fxResp.status : 'no-response'}`);
+            }
+        } catch (err) {
+            failures.push(`fxtwitter:${err?.message || 'error'}`);
+        }
+
+        // 2. Secondary fallback: X Syndication endpoint (with computed react-tweet token)
+        try {
+            const token = this.computeSyndicationToken(id);
+            const synUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}`;
+            const synResp = await this.fetchFn(synUrl, { credentials: 'omit' });
+            if (synResp && synResp.status === 404) {
+                return {
+                    meta: this.parseSyndicationTweet(id, null),
+                    notFound: true,
+                    failures
+                };
+            }
+            if (synResp && synResp.ok) {
+                const synData = await synResp.json();
+                const synMeta = this.parseSyndicationTweet(id, synData);
+                if (synMeta) {
+                    return { meta: synMeta, notFound: Boolean(synMeta.isUnavailable), failures };
+                }
+            } else {
+                failures.push(`syndication:${synResp ? synResp.status : 'no-response'}`);
+            }
+        } catch (err) {
+            failures.push(`syndication:${err?.message || 'error'}`);
+        }
+
+        if (sawNotFound) {
+            return {
+                meta: this.parseSyndicationTweet(id, null),
+                notFound: true,
+                failures
+            };
+        }
+
+        return { meta: null, notFound: false, failures };
+    }
+
+    async hydrateTweets(tweetIds = [], options = {}) {
         await this.init();
         if (!Array.isArray(tweetIds) || tweetIds.length === 0 || typeof this.fetchFn !== 'function') {
             return { hydrated: {} };
         }
 
+        const force = Boolean(options && options.force);
         const uniqueIds = Array.from(new Set(
             tweetIds
                 .map(id => String(id || '').trim())
@@ -715,6 +975,7 @@ export class XFriendsSyncManager {
 
         const nowMs = Date.now();
         const toFetch = uniqueIds.filter(id => {
+            if (force) return true;
             if (!this.needsTweetHydration(id)) return false;
             const cooldownUntil = this.failedHydrationUntil.get(id);
             if (cooldownUntil && nowMs < cooldownUntil) return false;
@@ -728,30 +989,24 @@ export class XFriendsSyncManager {
             }
             const promise = (async () => {
                 try {
-                    const url = `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(id)}&token=x`;
-                    const resp = await this.fetchFn(url, { credentials: 'omit' });
-                    if (resp && resp.status === 404) {
-                        this.failedHydrationUntil.delete(id);
-                        const meta = this.parseSyndicationTweet(id, null);
-                        if (meta) {
-                            this.state.postMetaMap[id] = meta;
-                            changed = true;
-                        }
-                        return;
-                    }
-                    if (!resp || !resp.ok) {
-                        this.failedHydrationUntil.set(id, Date.now() + 5 * 60 * 1000);
-                        return;
-                    }
-                    const data = await resp.json();
-                    const meta = this.parseSyndicationTweet(id, data);
+                    const { meta, notFound, failures } = await this.fetchTweetMetaFromSources(id);
                     if (meta) {
                         this.failedHydrationUntil.delete(id);
                         this.state.postMetaMap[id] = meta;
                         changed = true;
+                        return;
+                    }
+                    if (!notFound) {
+                        this.failedHydrationUntil.set(id, Date.now() + 5 * 60 * 1000);
+                        if (failures.length > 0 && typeof console !== 'undefined' && typeof console.warn === 'function') {
+                            console.warn(`X Friends Sync: Failed to hydrate tweet ${id} (${failures.join(', ')})`);
+                        }
                     }
                 } catch (err) {
                     this.failedHydrationUntil.set(id, Date.now() + 5 * 60 * 1000);
+                    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                        console.warn(`X Friends Sync: Unexpected error hydrating tweet ${id}`, err);
+                    }
                 } finally {
                     this.inflightHydrations.delete(id);
                 }
