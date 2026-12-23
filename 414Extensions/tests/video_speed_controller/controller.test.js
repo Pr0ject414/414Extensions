@@ -12,6 +12,7 @@ const __dirname = path.dirname(__filename);
 
 describe('video_speed_controller/controller.js', () => {
     let VSC;
+    let storageChangeListeners = [];
 
     beforeAll(() => {
         const scriptPath = path.resolve(__dirname, '../../video_speed_controller/controller.js');
@@ -27,7 +28,7 @@ describe('video_speed_controller/controller.js', () => {
                     set: jest.fn()
                 },
                 onChanged: {
-                    addListener: jest.fn()
+                    addListener: jest.fn((fn) => storageChangeListeners.push(fn))
                 }
             }
         };
@@ -1011,6 +1012,303 @@ describe('video_speed_controller/controller.js', () => {
             expect(modalHost.classList.contains('vsc-fs-hidden')).toBe(false);
             expect(bgHost.classList.contains('vsc-fs-hidden')).toBe(true);
             expect(bgHost.style.display).toBe('none');
+        });
+    });
+
+    describe('live stream detection and auto-reset', () => {
+        const makeTimeRanges = (endValue) => ({
+            length: 1,
+            start: () => 0,
+            end: () => endValue
+        });
+
+        beforeEach(() => {
+            document.body.innerHTML = '';
+            delete window.location;
+            window.location = { hostname: 'example.com' };
+            jest.clearAllMocks();
+        });
+
+        it('resets playbackRate to 1.0 on a generic duration=Infinity live stream without overwriting saved storage', () => {
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            Object.defineProperty(video, 'duration', { value: Infinity, configurable: true });
+            Object.defineProperty(video, 'currentTime', { value: 98, writable: true, configurable: true });
+            Object.defineProperty(video, 'seekable', { value: makeTimeRanges(100), configurable: true });
+            document.body.appendChild(video);
+
+            const result = VSC.evaluateLiveStreamAutoReset(video, true);
+
+            expect(result.liveState).toEqual({
+                isLive: true,
+                isAtLiveEdge: true,
+                source: 'duration-infinity'
+            });
+            expect(result.applied).toBe(true);
+            expect(video.playbackRate).toBe(1.0);
+            expect(chrome.storage.local.set).not.toHaveBeenCalled();
+        });
+
+        it('allows speeding up when behind live edge and snaps back to 1.0 once caught up', () => {
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            let seekEnd = 200;
+            Object.defineProperty(video, 'duration', { value: Infinity, configurable: true });
+            Object.defineProperty(video, 'currentTime', { value: 120, writable: true, configurable: true });
+            Object.defineProperty(video, 'seekable', {
+                get: () => makeTimeRanges(seekEnd),
+                configurable: true
+            });
+            document.body.appendChild(video);
+
+            // Behind live by 80s -> do not reset
+            const behindResult = VSC.evaluateLiveStreamAutoReset(video, true);
+            expect(behindResult.liveState.isLive).toBe(true);
+            expect(behindResult.liveState.isAtLiveEdge).toBe(false);
+            expect(behindResult.applied).toBe(false);
+            expect(video.playbackRate).toBe(1.8);
+
+            // User speeds up to 2.0x to catch up -> still behind -> do not reset
+            video.playbackRate = 2.0;
+            video.currentTime = 170;
+            const catchingUp = VSC.evaluateLiveStreamAutoReset(video, false);
+            expect(catchingUp.applied).toBe(false);
+            expect(video.playbackRate).toBe(2.0);
+
+            // Reaches live edge (within 8s) -> snaps back to 1.0
+            video.currentTime = 196;
+            const caughtUp = VSC.evaluateLiveStreamAutoReset(video, false);
+            expect(caughtUp.liveState.isAtLiveEdge).toBe(true);
+            expect(caughtUp.applied).toBe(true);
+            expect(video.playbackRate).toBe(1.0);
+            expect(chrome.storage.local.set).not.toHaveBeenCalled();
+        });
+
+        it('detects a growing DVR seekable window on finite-duration streams', () => {
+            const video = document.createElement('video');
+            video.playbackRate = 1.5;
+            let duration = 3600;
+            let seekEnd = 3600;
+            Object.defineProperty(video, 'duration', { get: () => duration, configurable: true });
+            Object.defineProperty(video, 'seekable', { get: () => makeTimeRanges(seekEnd), configurable: true });
+            Object.defineProperty(video, 'currentTime', { value: 3598, writable: true, configurable: true });
+            document.body.appendChild(video);
+
+            // First sample cannot prove growth yet
+            expect(VSC.evaluateLiveStreamAutoReset(video, true).applied).toBe(false);
+            expect(video.playbackRate).toBe(1.5);
+
+            // Window grows by 2s -> detected as live DVR at live edge
+            duration = 3602;
+            seekEnd = 3602;
+            video.currentTime = 3600;
+            const result = VSC.evaluateLiveStreamAutoReset(video, false);
+            expect(result.liveState).toEqual({
+                isLive: true,
+                isAtLiveEdge: true,
+                source: 'growing-seekable'
+            });
+            expect(result.applied).toBe(true);
+            expect(video.playbackRate).toBe(1.0);
+        });
+
+        it('uses YouTube livehead badge to distinguish live edge vs behind live, and ignores clips', () => {
+            window.location = { hostname: 'www.youtube.com' };
+
+            const player = document.createElement('div');
+            player.className = 'html5-video-player';
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            Object.defineProperty(video, 'duration', { value: 24444, configurable: true });
+            Object.defineProperty(video, 'currentTime', { value: 24440, writable: true, configurable: true });
+
+            const timeDisplay = document.createElement('div');
+            timeDisplay.className = 'ytp-time-display notranslate ytp-live';
+            const liveBadge = document.createElement('button');
+            liveBadge.className = 'ytp-live-badge ytp-button ytp-live-badge-is-livehead';
+            liveBadge.disabled = true;
+            liveBadge.textContent = 'Live';
+            timeDisplay.appendChild(liveBadge);
+            player.append(video, timeDisplay);
+            document.body.appendChild(player);
+
+            // 1. At YouTube livehead -> live and resets to 1.0
+            const liveHead = VSC.evaluateLiveStreamAutoReset(video, true);
+            expect(liveHead.liveState).toEqual({ isLive: true, isAtLiveEdge: true, source: 'youtube' });
+            expect(liveHead.applied).toBe(true);
+            expect(video.playbackRate).toBe(1.0);
+
+            // 2. Behind YouTube livehead (badge enabled and lacks livehead class) -> does NOT reset
+            VSC.resetVideoLiveState(video);
+            liveBadge.classList.remove('ytp-live-badge-is-livehead');
+            liveBadge.disabled = false;
+            video.playbackRate = 2.0;
+
+            const behind = VSC.evaluateLiveStreamAutoReset(video, true);
+            expect(behind.liveState).toEqual({ isLive: true, isAtLiveEdge: false, source: 'youtube' });
+            expect(behind.applied).toBe(false);
+            expect(video.playbackRate).toBe(2.0);
+
+            // 3. Real YouTube live DOM includes hidden .ytp-time-clip-icon template alongside livehead badge -> still live!
+            VSC.resetVideoLiveState(video);
+            const clipIcon = document.createElement('span');
+            clipIcon.className = 'ytp-time-clip-icon';
+            timeDisplay.appendChild(clipIcon);
+            liveBadge.classList.add('ytp-live-badge-is-livehead');
+            liveBadge.disabled = true;
+            video.playbackRate = 1.0;
+
+            expect(VSC.getLiveStreamState(video)).toEqual({ isLive: true, isAtLiveEdge: true, source: 'youtube' });
+
+            // Hold-to-speed-up while at YouTube livehead must NOT speed up (prevents buffering)
+            VSC.triggerOverride(video, true);
+            expect(video.playbackRate).toBe(1.0);
+            VSC.triggerOverride(video, false);
+            expect(video.playbackRate).toBe(1.0);
+
+            // While behind YouTube livehead, hold-to-speed-up IS allowed to catch up
+            liveBadge.classList.remove('ytp-live-badge-is-livehead');
+            liveBadge.disabled = false;
+            VSC.triggerOverride(video, true);
+            expect(video.playbackRate).toBe(2.0);
+            VSC.triggerOverride(video, false);
+            expect(video.playbackRate).toBe(1.0);
+
+            // 4. Actual YouTube /clip/ URL -> NOT treated as live
+            window.location = { hostname: 'www.youtube.com', pathname: '/clip/UgkxExample' };
+            VSC.resetVideoLiveState(video);
+            liveBadge.classList.add('ytp-live-badge-is-livehead');
+            liveBadge.disabled = true;
+            video.playbackRate = 1.8;
+
+            const clipState = VSC.getLiveStreamState(video);
+            expect(clipState).toEqual({ isLive: false, isAtLiveEdge: false, source: 'youtube-clip' });
+            expect(VSC.evaluateLiveStreamAutoReset(video, true).applied).toBe(false);
+            expect(video.playbackRate).toBe(1.8);
+        });
+
+        it('does not fight manual speedup when forceLastSaved is enabled after live reset on loadedmetadata', () => {
+            jest.useFakeTimers();
+            try {
+                chrome.storage.local.get.mockImplementation((keys, cb) => {
+                    cb({
+                        [VSC.VSC_STORAGE_KEYS.IS_ENABLED]: true,
+                        [VSC.VSC_STORAGE_KEYS.VISIBLE]: true,
+                        [VSC.VSC_STORAGE_KEYS.GLOBAL_MASTER_SWITCH]: true,
+                        [VSC.VSC_STORAGE_KEYS.OPTIONS]: {
+                            ...VSC.DEFAULT_VSC_OPTIONS,
+                            forceLastSaved: true
+                        }
+                    });
+                });
+                VSC.checkBlacklistAndInit();
+
+                const video = document.createElement('video');
+                video.playbackRate = 1.8;
+                Object.defineProperty(video, 'duration', { value: Infinity, configurable: true });
+                Object.defineProperty(video, 'currentTime', { value: 50, writable: true, configurable: true });
+                Object.defineProperty(video, 'seekable', { value: makeTimeRanges(52), configurable: true });
+                document.body.appendChild(video);
+
+                video.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                video.dispatchEvent(new Event('loadedmetadata'));
+                expect(video.playbackRate).toBe(1.0);
+
+                // Even after forceLastSaved grace period, target stays 1.0 (not reverted to 1.8)
+                jest.advanceTimersByTime(600);
+                expect(video.playbackRate).toBe(1.0);
+
+                // New video load resets state cleanly via emptied
+                video.dispatchEvent(new Event('emptied'));
+                video.playbackRate = 1.8;
+                video.dispatchEvent(new Event('loadedmetadata'));
+                expect(video.playbackRate).toBe(1.0);
+            } finally {
+                jest.useRealTimers();
+            }
+        });
+
+        it('immediately updates the overlay .vsc-value text when live auto-reset changes playbackRate without ratechange', () => {
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            Object.defineProperty(video, 'duration', { value: Infinity, configurable: true });
+            Object.defineProperty(video, 'currentTime', { value: 50, writable: true, configurable: true });
+            Object.defineProperty(video, 'seekable', { value: makeTimeRanges(52), configurable: true });
+            document.body.appendChild(video);
+
+            video.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+            const host = Array.from(document.querySelectorAll('.vsc-controller-host')).find(h => h._vscVideo === video);
+            expect(host).toBeDefined();
+            const valueEl = host.shadowRoot.querySelector('.vsc-value');
+            expect(valueEl.textContent).toBe('1.8');
+
+            // Trigger live reset without manually dispatching ratechange
+            VSC.evaluateLiveStreamAutoReset(video, true);
+            expect(video.playbackRate).toBe(1.0);
+            expect(valueEl.textContent).toBe('1.0');
+        });
+    });
+
+    describe('hold override behavior when already sped up', () => {
+        const triggerStorageOptionsChange = (newOptions) => {
+            storageChangeListeners.forEach((listener) => {
+                listener({
+                    [VSC.VSC_STORAGE_KEYS.OPTIONS]: { newValue: newOptions }
+                }, 'local');
+            });
+        };
+
+        beforeEach(() => {
+            document.body.innerHTML = '';
+        });
+
+        it('keeps current sped-up speed when holdSlowDownIfSpedUp is false (default)', () => {
+            triggerStorageOptionsChange({ ...VSC.DEFAULT_VSC_OPTIONS, keySpeed: 2.0, holdSlowDownIfSpedUp: false });
+
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            document.body.appendChild(video);
+            video.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+
+            const host = Array.from(document.querySelectorAll('.vsc-controller-host')).find(h => h._vscVideo === video);
+            const valueEl = host.shadowRoot.querySelector('.vsc-value');
+
+            VSC.triggerOverride(video, true);
+            expect(video.playbackRate).toBe(1.8);
+            expect(valueEl.textContent).toBe('1.8');
+
+            VSC.triggerOverride(video, false);
+            expect(video.playbackRate).toBe(1.8);
+        });
+
+        it('slows down to 1.0x while holding and restores previous sped-up speed on release when holdSlowDownIfSpedUp is true', () => {
+            triggerStorageOptionsChange({ ...VSC.DEFAULT_VSC_OPTIONS, keySpeed: 2.0, holdSlowDownIfSpedUp: true });
+
+            const video = document.createElement('video');
+            video.playbackRate = 1.8;
+            document.body.appendChild(video);
+            video.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+
+            const host = Array.from(document.querySelectorAll('.vsc-controller-host')).find(h => h._vscVideo === video);
+            const valueEl = host.shadowRoot.querySelector('.vsc-value');
+
+            VSC.triggerOverride(video, true);
+            expect(video.playbackRate).toBe(1.0);
+            expect(valueEl.textContent).toBe('1.0');
+
+            VSC.triggerOverride(video, false);
+            expect(video.playbackRate).toBe(1.8);
+            expect(valueEl.textContent).toBe('1.8');
+
+            // At 1.0x, holding still speeds up to keySpeed (2.0x)
+            video.playbackRate = 1.0;
+            VSC.triggerOverride(video, true);
+            expect(video.playbackRate).toBe(2.0);
+            expect(valueEl.textContent).toBe('2.0');
+
+            VSC.triggerOverride(video, false);
+            expect(video.playbackRate).toBe(1.0);
+            expect(valueEl.textContent).toBe('1.0');
         });
     });
 });

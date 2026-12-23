@@ -2761,8 +2761,9 @@
 
         let bannerHeader = container.querySelector('.x-forced-home-header');
         let listWrap = container.querySelector('.x-forced-home-list');
+        let bannerFooter = container.querySelector('.x-forced-home-footer');
 
-        if (!bannerHeader || !listWrap) {
+        if (!bannerHeader || !listWrap || !bannerFooter) {
             container.innerHTML = '';
             bannerHeader = document.createElement('div');
             bannerHeader.className = 'x-forced-home-header';
@@ -2770,6 +2771,14 @@
             const titleSpan = document.createElement('span');
             titleSpan.className = 'x-forced-home-title';
             bannerHeader.appendChild(titleSpan);
+            container.appendChild(bannerHeader);
+
+            listWrap = document.createElement('div');
+            listWrap.className = 'x-forced-home-list';
+            container.appendChild(listWrap);
+
+            bannerFooter = document.createElement('div');
+            bannerFooter.className = 'x-forced-home-footer';
 
             const dismissAllBtn = document.createElement('button');
             dismissAllBtn.type = 'button';
@@ -2803,12 +2812,8 @@
                     activeCbs.onDismissAllForced(tweetIds);
                 }
             });
-            bannerHeader.appendChild(dismissAllBtn);
-            container.appendChild(bannerHeader);
-
-            listWrap = document.createElement('div');
-            listWrap.className = 'x-forced-home-list';
-            container.appendChild(listWrap);
+            bannerFooter.appendChild(dismissAllBtn);
+            container.appendChild(bannerFooter);
         }
 
         const activeForcedIds = new Set(activeForcedPosts.map(p => p.tweetId));

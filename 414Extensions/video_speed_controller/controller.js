@@ -43,6 +43,7 @@ const DEFAULT_VSC_OPTIONS = {
     rememberSpeed: true,
     hideDefault: false,
     forceLastSaved: false,
+    holdSlowDownIfSpedUp: false,
     opacity: 0.3,
     buttonSize: 14,
     keySpeed: 2.0
@@ -153,10 +154,231 @@ const attachedVideos = new Set();
 
 // Track target speeds for enforcement
 const videoTargetSpeeds = new WeakMap();
+// Track overlay speed display elements per video
+const videoValueDisplays = new WeakMap();
 // Track anchors for invisible players
 const videoAnchors = new WeakMap();
 // Track override state per video
-const videoOverrideState = new WeakMap(); // { active: bool, originalSpeed: number }
+const videoOverrideState = new WeakMap(); // { active: bool, originalSpeed: number, overrideSpeed: number|null }
+
+function syncVideoSpeedDisplay(video) {
+    if (!video) return;
+    const display = videoValueDisplays.get(video);
+    if (!display) return;
+    const rate = Number(video.playbackRate);
+    if (!Number.isFinite(rate)) return;
+    const formatted = rate.toFixed(1);
+    if (display.textContent !== formatted) {
+        display.textContent = formatted;
+    }
+}
+// Track live stream detection state per video
+const videoLiveState = new WeakMap();
+
+const LIVE_EDGE_THRESHOLD_SEC = 8;
+const LIVE_GROWTH_MIN_DELTA_SEC = 0.5;
+const LIVE_CHECK_INTERVAL_MS = 1000;
+
+function getOrCreateVideoLiveState(video) {
+    let state = videoLiveState.get(video);
+    if (!state) {
+        state = {
+            hasCheckedOnLoad: false,
+            hasResetForCurrentLive: false,
+            lastSeekableEnd: NaN,
+            lastDuration: NaN,
+            isGrowingWindow: false,
+            wasBehindLive: false,
+            lastCheckMs: 0
+        };
+        videoLiveState.set(video, state);
+    }
+    return state;
+}
+
+function resetVideoLiveState(video) {
+    if (!video) return;
+    videoLiveState.set(video, {
+        hasCheckedOnLoad: false,
+        hasResetForCurrentLive: false,
+        lastSeekableEnd: NaN,
+        lastDuration: NaN,
+        isGrowingWindow: false,
+        wasBehindLive: false,
+        lastCheckMs: 0
+    });
+}
+
+function isYouTubeHost() {
+    const host = String((typeof window !== 'undefined' && window.location && window.location.hostname) || '').toLowerCase();
+    return host === 'youtube.com' || host.endsWith('.youtube.com');
+}
+
+function isElementVisiblyRendered(el, stopAt = null) {
+    let curr = el;
+    while (curr && curr !== stopAt && curr !== document.body && curr !== document.documentElement) {
+        if (curr.nodeType === 1) {
+            if (curr.hasAttribute('hidden') || curr.getAttribute('aria-hidden') === 'true') return false;
+            if (curr.style && (curr.style.display === 'none' || curr.style.visibility === 'hidden' || curr.style.opacity === '0')) return false;
+            if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+                try {
+                    const st = window.getComputedStyle(curr);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                } catch (e) {}
+            }
+        }
+        curr = curr.parentElement || (curr.parentNode && curr.parentNode.host);
+    }
+    return true;
+}
+
+function getYouTubeLiveState(video) {
+    if (!isYouTubeHost() || !video || video.nodeName !== 'VIDEO') return null;
+    const scope = (typeof video.closest === 'function' && video.closest('.html5-video-player')) || document;
+    if (!scope || typeof scope.querySelector !== 'function') return null;
+
+    const pathname = String((typeof window !== 'undefined' && window.location && window.location.pathname) || '');
+    if (pathname.startsWith('/clip/')) {
+        return { isLive: false, isAtLiveEdge: false, source: 'youtube-clip' };
+    }
+
+    const timeDisplay = scope.querySelector('.ytp-time-display.ytp-live');
+    if (!timeDisplay) {
+        return { isLive: false, isAtLiveEdge: false, source: null };
+    }
+
+    const liveBadge = timeDisplay.querySelector('.ytp-live-badge');
+    const isAtLiveEdge = Boolean(
+        liveBadge && (
+            (liveBadge.classList && liveBadge.classList.contains('ytp-live-badge-is-livehead')) ||
+            liveBadge.disabled === true
+        )
+    );
+    return { isLive: true, isAtLiveEdge, source: 'youtube' };
+}
+
+function getMediaRangeEnd(ranges) {
+    if (!ranges || typeof ranges.length !== 'number' || ranges.length <= 0 || typeof ranges.end !== 'function') {
+        return NaN;
+    }
+    try {
+        return ranges.end(ranges.length - 1);
+    } catch (e) {
+        return NaN;
+    }
+}
+
+function updateLiveWindowTracking(video, state) {
+    if (!video || !state) return { duration: NaN, seekEnd: NaN, bufferedEnd: NaN };
+    const duration = typeof video.duration === 'number' ? video.duration : NaN;
+    const seekEnd = getMediaRangeEnd(video.seekable);
+    const bufferedEnd = getMediaRangeEnd(video.buffered);
+
+    if (
+        Number.isFinite(seekEnd) &&
+        Number.isFinite(state.lastSeekableEnd) &&
+        (seekEnd - state.lastSeekableEnd) >= LIVE_GROWTH_MIN_DELTA_SEC
+    ) {
+        state.isGrowingWindow = true;
+    }
+    if (
+        Number.isFinite(duration) &&
+        Number.isFinite(state.lastDuration) &&
+        (duration - state.lastDuration) >= LIVE_GROWTH_MIN_DELTA_SEC
+    ) {
+        state.isGrowingWindow = true;
+    }
+
+    if (Number.isFinite(seekEnd)) state.lastSeekableEnd = seekEnd;
+    if (Number.isFinite(duration)) state.lastDuration = duration;
+
+    return { duration, seekEnd, bufferedEnd };
+}
+
+function getLiveStreamState(video) {
+    if (!video) {
+        return { isLive: false, isAtLiveEdge: false, source: null };
+    }
+
+    const ytState = getYouTubeLiveState(video);
+    if (ytState && (ytState.isLive || ytState.source === 'youtube-clip')) {
+        return ytState;
+    }
+
+    const state = getOrCreateVideoLiveState(video);
+    const duration = typeof video.duration === 'number' ? video.duration : NaN;
+    const seekEnd = getMediaRangeEnd(video.seekable);
+    const bufferedEnd = getMediaRangeEnd(video.buffered);
+    const currentTime = typeof video.currentTime === 'number' ? video.currentTime : 0;
+
+    if (duration === Infinity) {
+        let isAtLiveEdge = true;
+        if (Number.isFinite(seekEnd)) {
+            isAtLiveEdge = (seekEnd - currentTime) <= LIVE_EDGE_THRESHOLD_SEC;
+        } else if (Number.isFinite(bufferedEnd)) {
+            isAtLiveEdge = (bufferedEnd - currentTime) <= LIVE_EDGE_THRESHOLD_SEC;
+        }
+        return { isLive: true, isAtLiveEdge, source: 'duration-infinity' };
+    }
+
+    if (state.isGrowingWindow) {
+        const isAtLiveEdge = Number.isFinite(seekEnd)
+            ? (seekEnd - currentTime) <= LIVE_EDGE_THRESHOLD_SEC
+            : false;
+        return { isLive: true, isAtLiveEdge, source: 'growing-seekable' };
+    }
+
+    return { isLive: false, isAtLiveEdge: false, source: null };
+}
+
+function applyLiveSpeedReset(video) {
+    if (!video) return false;
+    const overrideState = videoOverrideState.get(video);
+    if (overrideState && overrideState.active) return false;
+
+    const needsRateUpdate = Math.abs(video.playbackRate - DEFAULT_SPEED) > 0.01;
+    videoTargetSpeeds.set(video, DEFAULT_SPEED);
+    if (needsRateUpdate) {
+        video.playbackRate = DEFAULT_SPEED;
+        syncVideoSpeedDisplay(video);
+        return true;
+    }
+    syncVideoSpeedDisplay(video);
+    return false;
+}
+
+function evaluateLiveStreamAutoReset(video, isNewLoad = false) {
+    if (!video) {
+        return { applied: false, liveState: { isLive: false, isAtLiveEdge: false, source: null } };
+    }
+    const state = getOrCreateVideoLiveState(video);
+    updateLiveWindowTracking(video, state);
+    const liveState = getLiveStreamState(video);
+
+    if (!liveState.isLive) {
+        state.wasBehindLive = false;
+        return { applied: false, liveState };
+    }
+
+    if (liveState.isAtLiveEdge) {
+        const shouldResetOnOpen = !state.hasResetForCurrentLive && (isNewLoad || !state.hasCheckedOnLoad);
+        const shouldResetOnCatchUp = state.wasBehindLive && video.playbackRate > DEFAULT_SPEED;
+        if (shouldResetOnOpen || shouldResetOnCatchUp) {
+            const applied = applyLiveSpeedReset(video);
+            state.hasResetForCurrentLive = true;
+            state.hasCheckedOnLoad = true;
+            state.wasBehindLive = false;
+            return { applied, liveState };
+        }
+        state.hasCheckedOnLoad = true;
+        state.wasBehindLive = false;
+        return { applied: false, liveState };
+    }
+
+    state.hasCheckedOnLoad = true;
+    state.wasBehindLive = true;
+    return { applied: false, liveState };
+}
 
 // Monitor Storage for Visibility/Enable changes
 if (isExtValid()) {
@@ -1008,6 +1230,10 @@ function attachController(video, initialSpeed) {
     // Set initial target for enforcement
     videoTargetSpeeds.set(video, video.playbackRate);
     videoOverrideState.set(video, { active: false, originalSpeed: null });
+    resetVideoLiveState(video);
+    if (video.readyState >= 1) {
+        evaluateLiveStreamAutoReset(video, true);
+    }
 
     // Create Host
     const host = document.createElement('div');
@@ -1103,6 +1329,7 @@ function attachController(video, initialSpeed) {
     const valueDisplay = document.createElement('span');
     valueDisplay.className = 'vsc-value';
     valueDisplay.textContent = video.playbackRate.toFixed(1);
+    videoValueDisplays.set(video, valueDisplay);
 
     // Controls
     const controls = document.createElement('div');
@@ -1143,7 +1370,7 @@ function attachController(video, initialSpeed) {
     let enforcementTimeout;
     function handleRateChange() {
         // Update UI immediately for responsiveness
-        valueDisplay.textContent = video.playbackRate.toFixed(1);
+        syncVideoSpeedDisplay(video);
 
         // Check override state [FIX 2: Enforcement Conflict]
         const overrideState = videoOverrideState.get(video);
@@ -1166,6 +1393,7 @@ function attachController(video, initialSpeed) {
                      if (Math.abs(video.playbackRate - target) > 0.05) {
                          debugLog("Enforcing speed", target, "over", video.playbackRate);
                          video.playbackRate = target;
+                         syncVideoSpeedDisplay(video);
                      }
                 }, 500); // 500ms grace period
             }
@@ -1173,16 +1401,43 @@ function attachController(video, initialSpeed) {
 
         // If override is active, ensure we stay at override speed
         if (isOverriding) {
-            const desired = currentConfig.options.keySpeed || 2.0;
+            const desired = typeof overrideState.overrideSpeed === 'number'
+                ? overrideState.overrideSpeed
+                : (currentConfig.options.keySpeed || 2.0);
             if (Math.abs(video.playbackRate - desired) > 0.05) {
                  // The site tried to fight back? Force it.
                  // Use a small timeout to avoid max stack if they really fight
-                 setTimeout(() => video.playbackRate = desired, 0);
+                 setTimeout(() => {
+                     video.playbackRate = desired;
+                     syncVideoSpeedDisplay(video);
+                 }, 0);
             }
         }
     }
 
     video.addEventListener('ratechange', handleRateChange);
+
+    // Reset live-stream tracking when SPA players reuse the same <video> element for a new video
+    video.addEventListener('emptied', () => {
+        resetVideoLiveState(video);
+    });
+
+    video.addEventListener('loadedmetadata', () => {
+        evaluateLiveStreamAutoReset(video, true);
+    });
+
+    video.addEventListener('durationchange', () => {
+        const state = getOrCreateVideoLiveState(video);
+        evaluateLiveStreamAutoReset(video, !state.hasResetForCurrentLive);
+    });
+
+    video.addEventListener('timeupdate', () => {
+        const state = getOrCreateVideoLiveState(video);
+        const now = Date.now();
+        if (now - state.lastCheckMs < LIVE_CHECK_INTERVAL_MS) return;
+        state.lastCheckMs = now;
+        evaluateLiveStreamAutoReset(video, false);
+    });
 
     // Prevent site scripts from pausing the video mid-hold while Spacebar speed override is active
     let lastOverrideResumeMs = 0;
@@ -1285,9 +1540,12 @@ function attachController(video, initialSpeed) {
             if (spaceTargetVideo === video) spaceTargetVideo = null;
             delete video.dataset.vscAttached;
             videoTargetSpeeds.delete(video);
+            videoValueDisplays.delete(video);
             videoAnchors.delete(video);
             return;
         }
+
+        syncVideoSpeedDisplay(video);
 
         const rect = video.getBoundingClientRect();
         const vw = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -1494,29 +1752,54 @@ function attachController(video, initialSpeed) {
 }
 
 function triggerOverride(video, active) {
-    const state = videoOverrideState.get(video) || { active: false, originalSpeed: null };
+    const state = videoOverrideState.get(video) || { active: false, originalSpeed: null, overrideSpeed: null };
     const overrideSpeed = currentConfig.options.keySpeed || 2.0;
 
     if (active) {
         if (state.active) return; // Already active
 
+        const currentRate = Number(video.playbackRate);
+        const effectiveRate = Number.isFinite(currentRate) ? currentRate : DEFAULT_SPEED;
+        let targetOverrideSpeed = overrideSpeed;
+
+        if (effectiveRate > DEFAULT_SPEED + 0.05) {
+            if (currentConfig.options.holdSlowDownIfSpedUp) {
+                targetOverrideSpeed = DEFAULT_SPEED;
+            } else {
+                // Keep at the current sped up speed
+                return;
+            }
+        }
+
+        // Never speed up while already at the live edge (causes buffering/stalling)
+        if (targetOverrideSpeed > DEFAULT_SPEED + 0.05) {
+            const liveState = getLiveStreamState(video);
+            if (liveState.isLive && liveState.isAtLiveEdge) {
+                return;
+            }
+        }
+
         state.active = true;
-        state.originalSpeed = video.playbackRate;
+        state.originalSpeed = effectiveRate;
+        state.overrideSpeed = targetOverrideSpeed;
         videoOverrideState.set(video, state);
 
         // Apply speed
-        video.playbackRate = overrideSpeed;
+        video.playbackRate = targetOverrideSpeed;
+        syncVideoSpeedDisplay(video);
 
     } else {
         if (!state.active) return; // Not active
 
         state.active = false;
-        const restoreSpeed = state.originalSpeed || 1.0;
+        const restoreSpeed = state.originalSpeed || DEFAULT_SPEED;
         state.originalSpeed = null;
+        state.overrideSpeed = null;
         videoOverrideState.set(video, state);
 
         // Restore speed
         video.playbackRate = restoreSpeed;
+        syncVideoSpeedDisplay(video);
 
         // Sync target speed so enforcement doesn't fight the restore
         videoTargetSpeeds.set(video, restoreSpeed);
@@ -2222,6 +2505,7 @@ function updateSpeed(video, diff, reset = false, targetValue = null) {
 
     const finalRate = parseFloat(newRate.toFixed(2));
     video.playbackRate = finalRate;
+    syncVideoSpeedDisplay(video);
 
     // Update our target so we don't fight ourselves
     videoTargetSpeeds.set(video, finalRate);
@@ -2346,6 +2630,11 @@ if (typeof window !== 'undefined') {
         isVideoOccluded,
         isInsideFullViewportOverlay,
         invalidateFullFrameCache,
+        syncVideoSpeedDisplay,
+        triggerOverride,
+        getLiveStreamState,
+        evaluateLiveStreamAutoReset,
+        resetVideoLiveState,
         isMouseOverrideActive: () => overrideTriggeredByMouse,
         isKeyOverrideActive: () => overrideTriggeredByKey
     };

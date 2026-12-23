@@ -783,6 +783,9 @@ describe('xLocationUI.js', () => {
         const dismissAllBtn = container.querySelector('.x-forced-dismiss-all-btn');
         expect(dismissAllBtn).not.toBeNull();
         expect(dismissAllBtn.textContent).toBe('Dismiss All');
+        expect(container.querySelector('.x-forced-home-header .x-forced-dismiss-all-btn')).toBeNull();
+        expect(container.lastElementChild.className).toBe('x-forced-home-footer');
+        expect(container.lastElementChild.contains(dismissAllBtn)).toBe(true);
 
         dismissAllBtn.click();
 

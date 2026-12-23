@@ -555,6 +555,15 @@ article[data-testid="tweet"] .x-tweet-filtered-placeholder {
     border-bottom: 1px solid rgba(245, 158, 11, 0.25);
 }
 
+.x-forced-home-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 10px 14px;
+    background: rgba(245, 158, 11, 0.08);
+    border-top: 1px solid rgba(245, 158, 11, 0.25);
+}
+
 .x-forced-home-title {
     font-size: 13px;
     font-weight: 700;

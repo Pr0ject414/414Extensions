@@ -14,6 +14,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- VSC Elements ---
     const vscPowerToggle = document.getElementById('vscPowerToggle');
     const vscPopupKeySpeed = document.getElementById('vscPopupKeySpeed');
+    const vscHoldSlowDownToggle = document.getElementById('vscHoldSlowDownToggle');
     const vscSaveSpeedBtn = document.getElementById('vscSaveSpeedBtn');
     const vscAddBlacklistBtn = document.getElementById('vscAddBlacklistBtn');
     const vscPopupStatus = document.getElementById('vscPopupStatus');
@@ -601,6 +602,7 @@ document.addEventListener('DOMContentLoaded', () => {
         
         const vscOptions = result[VSC_STORAGE_KEYS.OPTIONS] || {};
         if (vscPopupKeySpeed) vscPopupKeySpeed.value = vscOptions.keySpeed || 2.0;
+        if (vscHoldSlowDownToggle) vscHoldSlowDownToggle.checked = vscOptions.holdSlowDownIfSpedUp === true;
 
         if (vscGlobalDefaultDisplay) {
             const globalDefault = result[VSC_STORAGE_KEYS.GLOBAL_DEFAULT_SPEED] || 1.0;
@@ -794,6 +796,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const isEnabled = vscPowerToggle.checked;
             chrome.storage.local.set({ [VSC_STORAGE_KEYS.IS_ENABLED]: isEnabled });
             chrome.runtime.sendMessage({ action: "setVscModuleEnabled", enabled: isEnabled });
+        });
+    }
+
+    if (vscHoldSlowDownToggle) {
+        vscHoldSlowDownToggle.addEventListener('change', () => {
+            const holdSlowDownIfSpedUp = vscHoldSlowDownToggle.checked;
+            chrome.storage.local.get([VSC_STORAGE_KEYS.OPTIONS], (result) => {
+                const options = result[VSC_STORAGE_KEYS.OPTIONS] || {};
+                options.holdSlowDownIfSpedUp = holdSlowDownIfSpedUp;
+                chrome.storage.local.set({ [VSC_STORAGE_KEYS.OPTIONS]: options });
+            });
         });
     }
 

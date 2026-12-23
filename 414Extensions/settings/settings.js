@@ -33,6 +33,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const vscRememberSpeedInput = document.getElementById('vscRememberSpeed');
     const vscHideDefaultInput = document.getElementById('vscHideDefault');
     const vscForceLastSavedInput = document.getElementById('vscForceLastSaved');
+    const vscHoldSlowDownIfSpedUpInput = document.getElementById('vscHoldSlowDownIfSpedUp');
     const vscOpacityInput = document.getElementById('vscOpacity');
     const vscButtonSizeInput = document.getElementById('vscButtonSize');
     const vscKeySpeedInput = document.getElementById('vscKeySpeed');
@@ -97,6 +98,7 @@ document.addEventListener('DOMContentLoaded', () => {
         rememberSpeed: true,
         hideDefault: false,
         forceLastSaved: false,
+        holdSlowDownIfSpedUp: false,
         opacity: 0.3,
         buttonSize: 14,
         keySpeed: 2.0
@@ -154,6 +156,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (vscRememberSpeedInput) vscRememberSpeedInput.checked = vscOptions.rememberSpeed !== false;
             if (vscHideDefaultInput) vscHideDefaultInput.checked = vscOptions.hideDefault === true;
             if (vscForceLastSavedInput) vscForceLastSavedInput.checked = vscOptions.forceLastSaved === true;
+            if (vscHoldSlowDownIfSpedUpInput) vscHoldSlowDownIfSpedUpInput.checked = vscOptions.holdSlowDownIfSpedUp === true;
             if (vscOpacityInput) vscOpacityInput.value = vscOptions.opacity || 0.3;
             if (vscButtonSizeInput) vscButtonSizeInput.value = vscOptions.buttonSize || 14;
             if (vscKeySpeedInput) vscKeySpeedInput.value = vscOptions.keySpeed || 2.0;
@@ -330,6 +333,7 @@ document.addEventListener('DOMContentLoaded', () => {
                  rememberSpeed: vscRememberSpeedInput.checked,
                  hideDefault: vscHideDefaultInput.checked,
                  forceLastSaved: vscForceLastSavedInput.checked,
+                 holdSlowDownIfSpedUp: vscHoldSlowDownIfSpedUpInput ? vscHoldSlowDownIfSpedUpInput.checked : false,
                  opacity: parseFloat(vscOpacityInput.value),
                  buttonSize: parseInt(vscButtonSizeInput.value),
                  keySpeed: parseFloat(vscKeySpeedInput.value)
@@ -370,6 +374,7 @@ document.addEventListener('DOMContentLoaded', () => {
              vscRememberSpeedInput.checked = DEFAULT_VSC_OPTIONS.rememberSpeed;
              vscHideDefaultInput.checked = DEFAULT_VSC_OPTIONS.hideDefault;
              vscForceLastSavedInput.checked = DEFAULT_VSC_OPTIONS.forceLastSaved;
+             if (vscHoldSlowDownIfSpedUpInput) vscHoldSlowDownIfSpedUpInput.checked = DEFAULT_VSC_OPTIONS.holdSlowDownIfSpedUp;
              vscOpacityInput.value = DEFAULT_VSC_OPTIONS.opacity;
              vscButtonSizeInput.value = DEFAULT_VSC_OPTIONS.buttonSize;
              vscKeySpeedInput.value = DEFAULT_VSC_OPTIONS.keySpeed;
